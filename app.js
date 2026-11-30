@@ -1868,7 +1868,7 @@ function renderRoutineDays(dias){
 
 // ---------- ARRANQUE ----------
 function esVistaCoach(role){
-  return role === 'coach' || role === 'profesor' || role === 'super_admin' || role === 'responsable_sede' || role === 'loc' || role === 'asistente_online';
+  return role === 'coach' || role === 'profesor' || role === 'super_admin' || role === 'responsable_sede' || role === 'loc' || role === 'asistente_online' || role === 'asistente_protocolos';
 }
 
 async function boot(){
@@ -1878,15 +1878,17 @@ async function boot(){
   await loadProfile();
   if(!profile){ renderAuth(); return; }
   if(await debeCrearClaveNueva()){ renderCrearClaveNueva(); return; }
-  setTimeout(limpiarMediosVencidos, 4000);
-  pushSincronizar();
+  if(profile.role !== 'asistente_protocolos'){
+    setTimeout(limpiarMediosVencidos, 4000);
+    pushSincronizar();
+  }
   await renderInicio();
 }
 
 // Pantalla inicial después de entrar. Si la app se abrió tocando una
 // notificación (?abrir=chat|rutina), va directo a ese chat o a la rutina.
 async function renderInicio(){
-  if(profile.role === 'asistente_online') return renderCoachHome();
+  if(['asistente_online', 'asistente_protocolos'].includes(profile.role)) return renderCoachHome();
   const destino = tomarDestinoNotificacionDeUrl();
   if(destino && await abrirDestinoNotificacion(destino)) return;
   if(esVistaCoach(profile.role)) await renderCoachHome();
@@ -1978,8 +1980,10 @@ async function handleLogin(){
     return;
   }
   if(await debeCrearClaveNueva()){ renderCrearClaveNueva(); return; }
-  setTimeout(limpiarMediosVencidos, 4000);
-  pushSincronizar();
+  if(profile.role !== 'asistente_protocolos'){
+    setTimeout(limpiarMediosVencidos, 4000);
+    pushSincronizar();
+  }
   await renderInicio();
 }
 
@@ -2024,7 +2028,7 @@ async function handleSignup(){
 async function handleLogout(){
   cleanupSocialRealtime();
   descansoDetener();
-  await pushQuitarDeEsteCelular();
+  if(profile?.role !== 'asistente_protocolos') await pushQuitarDeEsteCelular();
   await sb.auth.signOut();
   session = null; profile = null;
   renderAuth();
@@ -4911,7 +4915,7 @@ async function renderHistorialRutinas(alumno, volverFn, permitirDuplicar){
       <div class="row-flex" style="margin-bottom:6px;">
         <div><h2 style="margin:0 0 7px;">${escapeHtml(r.nombre)}</h2>${routineOriginBadge(r, profile.role === 'alumno')}</div>
         <div style="display:flex; gap:6px;">
-          <button class="btn-sm" data-pdf-id="${r.id}">${ICONS.download} PDF</button>
+          ${profile.role === 'asistente_protocolos' ? '' : `<button class="btn-sm" data-pdf-id="${r.id}">${ICONS.download} PDF</button>`}
           ${puedeEditar ? `<button class="btn-sm" data-edit-id="${r.id}">${ICONS.edit} Editar</button>` : ''}
           ${puedeDuplicar ? `<button class="btn-sm" data-dup-id="${r.id}">Usar como base</button>` : ''}
           ${esRolProfe() ? `<button class="btn-sm" data-pl-id="${r.id}">⧉ Plantilla</button>` : ''}
@@ -5008,6 +5012,7 @@ function normalizarTexto(txt){
 }
 
 async function renderCoachHome(){
+  if(profile?.role === 'asistente_protocolos') return window.STCAsistenteOnline?.homeProtocolos();
   if(profile?.role === 'asistente_online') return window.STCAsistenteOnline?.home();
   cleanupSocialRealtime();
   if(esLoc()) return renderLocHome();
@@ -5760,7 +5765,8 @@ async function renderCoachAlumnoDetail(alumnoId, volver){
     sb.from('mediciones').select('fecha, tipo').eq('alumno_id', alumnoId).order('fecha', { ascending:false }).limit(1)
   ]);
 
-  if(!alumno){ showToast('No se pudo cargar la ficha del alumno.'); return (volver || renderCoachHome)(); }
+  const esAsistenteProtocolos = profile.role === 'asistente_protocolos';
+  if(!alumno || (esAsistenteProtocolos && alumno.role !== 'alumno')){ showToast('No se pudo cargar la ficha del alumno.'); return (volver || renderCoachHome)(); }
   const todasSesiones = markPRs(sesiones || []);
   const conSeries = todasSesiones.filter(s => (s.sesion_series||[]).length > 0);
   const fechas = conSeries.map(s => s.fecha);
@@ -5770,7 +5776,7 @@ async function renderCoachAlumnoDetail(alumnoId, volver){
   const rutinaVencida = rutina ? estaVencida(rutina.fecha, 30) : false;
   // Modo observador: un profesor que no es el asignado a este alumno puede entrar a mirar
   // (por ejemplo si el profe titular faltó), pero no puede crear, editar ni eliminar nada.
-  const soloObservador = profile.role === 'profesor' && alumno.profesor_id !== profile.id;
+  const soloObservador = esAsistenteProtocolos || (profile.role === 'profesor' && alumno.profesor_id !== profile.id);
   const esSuperAdmin = esGestor() || profile.role === 'ceo';
   const puedeEditarNombre = esSuperAdmin || (profile.role === 'profesor' && !soloObservador && alumno.role === 'alumno');
 
@@ -5790,7 +5796,7 @@ async function renderCoachAlumnoDetail(alumnoId, volver){
 
     ${soloObservador ? `
       <div class="card" style="font-size:12.5px; border-color:var(--orange); color:var(--chalk);">
-        ${ICONS.activity} Estás viendo este alumno en modo observador (no está asignado a ti) — puedes ver todo, pero no editar ni eliminar nada.
+        ${ICONS.activity} ${esAsistenteProtocolos ? 'Consulta de protocolos · Solo lectura' : 'Estás viendo este alumno en modo observador (no está asignado a ti) — puedes ver todo, pero no editar ni eliminar nada.'}
       </div>
     ` : ''}
 
@@ -5845,7 +5851,7 @@ async function renderCoachAlumnoDetail(alumnoId, volver){
       ${toggleStateHtml()}
     </button>
     <div class="hidden ficha-wrap" id="entrevista-inicial-wrap">
-      <div class="sub" style="margin:6px 0;"><b>Audio de la entrevista</b> · grábala aquí mismo o sube la nota de voz</div>
+      <div class="sub" style="margin:6px 0;"><b>Audio de la entrevista</b>${esAsistenteProtocolos ? '' : ' · grábala aquí mismo o sube la nota de voz'}</div>
       <div id="entrevista-audio-holder"></div>
       <div class="sub" style="margin:16px 0 6px;"><b>Ficha de ingreso</b></div>
       <div id="ficha-holder"></div>
@@ -5972,7 +5978,7 @@ async function renderCoachAlumnoDetail(alumnoId, volver){
     };
   }
   if(historial && historial.length){
-    document.getElementById('btn-ver-historial-rutinas').onclick = () => renderHistorialRutinas(alumno, () => renderCoachAlumnoDetail(alumnoId), !soloObservador);
+    document.getElementById('btn-ver-historial-rutinas').onclick = () => renderHistorialRutinas(alumno, () => renderCoachAlumnoDetail(alumnoId, volver), !soloObservador);
   }
   if(rutina && !soloObservador){
     const btnDelRutina = document.getElementById('btn-eliminar-rutina');

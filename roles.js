@@ -15,6 +15,7 @@ window.rolEtiqueta = (p) => {
   if(p.role === 'super_admin') return p.es_super ? 'Super administrador' : 'Administrador';
   if(p.role === 'responsable_sede') return 'Responsable de Sede';
   if(p.role === 'asistente_online') return 'Asistente online';
+  if(p.role === 'asistente_protocolos') return 'Asistente de Protocolos';
   if(p.role === 'loc') return 'Líder de Operación Comercial';
   if(p.role === 'profesor' && p.es_supervisor) return 'Profesor supervisor';
   if(p.role === 'profesor' || p.role === 'coach') return 'Profesor';
@@ -490,7 +491,7 @@ window.montarGestionPerfiles = async function(holderId){
     const alumnos = vis.filter(p => p.role === 'alumno');
     const mostrarAlumnos = q ? alumnos.slice(0, 30) : [];
     const fila = (p) => `<div class="rl-perfil" data-id="${p.id}">${typeof renderProfileAvatar === 'function' ? renderProfileAvatar(p, 'avatar-chat') : ''}<div class="n">${esc(p.nombre || '(sin nombre)')}<small>${esc(rolEtiqueta(p))}</small></div>
-      <select data-rol><option value="alumno"${p.role === 'alumno' ? ' selected' : ''}>Alumno</option><option value="profesor"${p.role === 'profesor' ? ' selected' : ''}>Profesor</option><option value="responsable_sede"${p.role === 'responsable_sede' ? ' selected' : ''}>Responsable de Sede</option><option value="loc"${p.role === 'loc' ? ' selected' : ''}>LOC</option>${profile.role === 'super_admin' ? `<option value="asistente_online"${p.role === 'asistente_online' ? ' selected' : ''}>Asistente online</option>` : ''}${profile.es_super ? `<option value="super_admin"${p.role === 'super_admin' ? ' selected' : ''}>Administrador</option>` : ''}</select>
+      <select data-rol><option value="alumno"${p.role === 'alumno' ? ' selected' : ''}>Alumno</option><option value="profesor"${p.role === 'profesor' ? ' selected' : ''}>Profesor</option><option value="responsable_sede"${p.role === 'responsable_sede' ? ' selected' : ''}>Responsable de Sede</option><option value="loc"${p.role === 'loc' ? ' selected' : ''}>LOC</option>${profile.role === 'super_admin' ? `<option value="asistente_online"${p.role === 'asistente_online' ? ' selected' : ''}>Asistente online</option><option value="asistente_protocolos"${p.role === 'asistente_protocolos' ? ' selected' : ''}>Asistente de Protocolos</option>` : ''}${profile.es_super ? `<option value="super_admin"${p.role === 'super_admin' ? ' selected' : ''}>Administrador</option>` : ''}</select>
       <label class="sup"><input type="checkbox" data-sup${p.es_supervisor ? ' checked' : ''}${p.role === 'profesor' ? '' : ' disabled'}> Supervisor</label>
       <button class="btn-sm" data-guardar>Guardar</button>
       <div class="rl-extra" data-extra${p.role === 'profesor' ? '' : ' hidden'}>

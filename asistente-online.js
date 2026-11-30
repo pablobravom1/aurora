@@ -359,5 +359,92 @@
     await refrescar();
   }
 
-  window.STCAsistenteOnline = {home, iniciarClaveTemporal, tieneFormatoTemporal: clave => patron.test(clave.trim())};
+  async function homeProtocolos({consulta = '', pagina = 0} = {}) {
+    cleanupSocialRealtime();
+    root().innerHTML = `
+      <div class="header-actions">
+        <div><h1>Asistente de Protocolos</h1><p class="sub">Consulta de alumnos · Solo lectura</p></div>
+        <button type="button" class="switch-user" id="prot-salir">Salir</button>
+      </div>
+      <section class="card">
+        <h2>Alumnos</h2>
+        <label for="prot-buscar">Buscar por nombre o apellido</label>
+        <input type="search" autocomplete="off" id="prot-buscar" maxlength="120">
+        <p id="prot-estado" class="sub" role="status"></p>
+        <div id="prot-lista"></div>
+        <div class="row-flex">
+          <button class="btn-sm" type="button" id="prot-anterior" hidden>Anterior</button>
+          <button class="btn-sm" type="button" id="prot-siguiente" hidden>Siguiente</button>
+        </div>
+      </section>`;
+    const buscar = document.getElementById('prot-buscar');
+    const estado = document.getElementById('prot-estado');
+    const lista = document.getElementById('prot-lista');
+    const anterior = document.getElementById('prot-anterior');
+    const siguiente = document.getElementById('prot-siguiente');
+    const porPagina = 40;
+    let solicitud = 0, espera;
+    buscar.value = consulta;
+    document.getElementById('prot-salir').onclick = handleLogout;
+
+    async function cargar() {
+      const vigente = ++solicitud;
+      anterior.hidden = true;
+      siguiente.hidden = true;
+      lista.replaceChildren();
+      estado.textContent = 'Cargando alumnos…';
+      const {data, error} = await sb.rpc('stc_protocolos_alumnos', {
+        p_busqueda: buscar.value, p_offset: pagina * porPagina
+      });
+      if (!lista.isConnected || vigente !== solicitud) return;
+      if (error || !Array.isArray(data)) {
+        estado.textContent = error?.code === '42501'
+          ? 'Para consultar alumnos, activa tu cuenta con la clave temporal.'
+          : 'No se pudo cargar la lista. Intenta otra vez.';
+        if (error?.code !== '42501') {
+          const reintentar = document.createElement('button');
+          reintentar.type = 'button';
+          reintentar.className = 'btn-sm';
+          reintentar.textContent = 'Reintentar';
+          reintentar.onclick = cargar;
+          lista.append(reintentar);
+        }
+        return;
+      }
+      if (!data.length && pagina > 0) { pagina--; return cargar(); }
+      estado.textContent = data.length ? 'Página ' + (pagina + 1) : 'No hay alumnos que coincidan.';
+      anterior.hidden = pagina === 0;
+      siguiente.hidden = data.length <= porPagina;
+      lista.innerHTML = data.slice(0, porPagina).map((a, i) => `
+        <article class="session-card">
+          <div class="row-flex">
+            <strong>${escapeHtml(a.nombre || 'Alumno')}</strong>
+            <button class="btn-sm" type="button" data-prot-ficha="${i}">Ver ficha
+              <span class="hidden">${escapeHtml(a.nombre || '')}</span>
+            </button>
+          </div>
+          <div>${renderEstadoVencimiento('Rutina', a.rutina_fecha, 30, 'sin rutina activa')}</div>
+          <div>${renderEstadoVencimiento('Medición', a.medicion_fecha, 60, 'sin mediciones')}</div>
+          <div class="sub">Entrevista · ${fecha(a.entrevista_fecha)}</div>
+        </article>`).join('');
+      lista.querySelectorAll('[data-prot-ficha]').forEach(boton => {
+        boton.onclick = () => renderCoachAlumnoDetail(data[Number(boton.dataset.protFicha)].id,
+          () => homeProtocolos({consulta: buscar.value, pagina}));
+      });
+    }
+
+    buscar.oninput = () => {
+      pagina = 0;
+      solicitud++;
+      lista.replaceChildren();
+      anterior.hidden = siguiente.hidden = true;
+      clearTimeout(espera);
+      espera = setTimeout(cargar, 230);
+    };
+    anterior.onclick = () => { pagina--; cargar(); };
+    siguiente.onclick = () => { pagina++; cargar(); };
+    await cargar();
+  }
+
+  window.STCAsistenteOnline = {home, homeProtocolos, iniciarClaveTemporal, tieneFormatoTemporal: clave => patron.test(clave.trim())};
 })();
