@@ -448,7 +448,43 @@ function addDaysStr(iso, days){
 // Vigencia (solo vista profe/super admin): true si la fecha ya pasó su plazo de días.
 function estaVencida(fechaIso, diasVigencia){
   if(!fechaIso) return false;
+  if(diasVigencia === 30 || diasVigencia === 60){
+    const vence = stcFechaVencimiento(fechaIso, diasVigencia / 30);
+    return !!vence && todayStr() >= vence;
+  }
   return fechaIso < addDaysStr(todayStr(), -diasVigencia);
+}
+function stcFechaVencimiento(fecha, meses){
+  const texto = String(fecha).slice(0,10);
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(texto)) return null;
+  const [y,m,d] = texto.split('-').map(Number);
+  if(new Date(Date.UTC(y,m-1,d)).toISOString().slice(0,10) !== texto) return null;
+  const destino=new Date(Date.UTC(y,m-1+meses,1));
+  const ultimo=new Date(Date.UTC(destino.getUTCFullYear(),destino.getUTCMonth()+1,0)).getUTCDate();
+  destino.setUTCDate(Math.min(d,ultimo));
+  return destino.toISOString().slice(0,10);
+}
+function stcEstadoProtocolos(alumno, macro, medicion, hoy=todayStr()){
+  const estadoFecha = (fecha, meses) => {
+    const vence = stcFechaVencimiento(fecha, meses);
+    if(!vence) return {estado:'sin-registro', texto:'Pendiente de registrar'};
+    if(hoy >= vence) return {estado:'vencido', texto:'Vencido', fecha:vence};
+    return {estado:'vigente', texto:'Al día', fecha:vence};
+  };
+  return [
+    {nombre:'Entrevista inicial', ...(alumno.entrevista_excepcion ? {estado:'excepcion',texto:'Excepción registrada'} : alumno.entrevista_audio_url || alumno.entrevista_fecha ? {estado:'vigente',texto:'Registrada'} : {estado:'sin-registro',texto:'Pendiente de registrar'})},
+    {nombre:'Macrociclo',...estadoFecha(macro,1)},
+    {nombre:'Medición corporal',...estadoFecha(medicion,2)}
+  ];
+}
+async function stcCargarEstadoProtocolos(alumno,rutina,holder){
+  const [med,meso]=await Promise.all([sb.from('mediciones').select('fecha,tipo').eq('alumno_id',alumno.id).order('fecha',{ascending:false}).limit(1),sb.from('mesociclos').select('inicio,estado,rutina_id').eq('alumno_id',alumno.id).order('created_at',{ascending:false}).limit(8)]);
+  if(!holder?.isConnected) return;
+  const m=(meso.data||[]).find(x=>x.rutina_id===rutina?.id);
+  const datos=stcEstadoProtocolos(alumno,m?.inicio||rutina?.fecha,med.data?.[0]?.fecha);
+  if(meso.error) datos[1]={nombre:'Macrociclo',estado:'sin-datos',texto:'No se pudo verificar'};
+  if(med.error) datos[2]={nombre:'Medición corporal',estado:'sin-datos',texto:'No se pudo verificar'};
+  holder.innerHTML=`<section class="card stc-protocolos-alumno"><h2>Mis protocolos</h2><p class="sub">Tu seguimiento con el profesor</p>${datos.map(d=>`<div class="stc-protocolo"><span>${escapeHtml(d.nombre)}${d.fecha?`<small>${d.estado==='vencido'?'Venció':'Vence'} el ${formatDateShort(d.fecha)}</small>`:''}</span><strong class="stc-protocolo-${d.estado}">${escapeHtml(d.texto)}</strong></div>`).join('')}<p class="sub" style="margin:10px 0 0">Si falta un registro, consúltalo con tu profesor.</p></section>`;
 }
 // Línea de estado "Rutina: 12 ago (vencida)" — en rojo si venció. Uso exclusivo de vistas de coach/super admin.
 // notaExtra es opcional (ej. "no aplica"/"no quiso") — se agrega entre paréntesis
@@ -615,9 +651,12 @@ function groupPorDia(ejercicios){
     .sort((a,b) => (a.dia_orden||0)-(b.dia_orden||0) || (a.orden||0)-(b.orden||0))
     .forEach(ex => {
       const nombreDia = ex.dia_nombre || 'Rutina';
-      let d = dias.find(d => d.nombre === nombreDia);
-      if(!d){ d = { nombre: nombreDia, ejercicios: [] }; dias.push(d); }
-      d.ejercicios.push(ex);
+      let d = dias.find(d => d.orden === (ex.dia_orden||0) && d.nombre === nombreDia);
+      if(!d){ d = { nombre: nombreDia, orden:ex.dia_orden||0, ejercicios: [] }; dias.push(d); }
+      if(ex.circuito?.bloque==='abdomen'){
+        if(!d.abdomen) d.abdomen={nombre:nombreDia+' · Abdomen',circuito:fxNormalizar(ex.circuito),ejercicios:[]};
+        d.abdomen.ejercicios.push(ex);
+      }else d.ejercicios.push(ex);
     });
   return dias;
 }
@@ -775,6 +814,7 @@ function fxCfgPaso(d, key, dir){
 function fxCambiarTipoDia(d, formato){
   const dia = rutinaEditorDias[d];
   if(!dia) return;
+  if(formato && dia.abdomen){ showToast('Quita el bloque de abdomen antes de convertir todo el día en funcional.'); return; }
   if(!formato){ dia.circuito = null; dia.ejercicios.forEach(ex => { delete ex.circuito; }); }
   else if(!fxDeDia(dia)) dia.circuito = fxDefaults(formato);
   rutinaExAbierto = null;
@@ -889,6 +929,8 @@ function fxTarjetaAbiertaHtml(row, d, e, total, cfg){
 
 // ---------- Tarjeta en el registro del día ----------
 function fxSesionCardHtml(dia){
+  const abdomen=dia?.abdomen;
+  if(abdomen) dia=abdomen;
   const cfg = fxDeDia(dia);
   if(!cfg) return '';
   const exs = (dia.ejercicios || []).filter(e => (e.nombre || '').trim());
@@ -896,7 +938,7 @@ function fxSesionCardHtml(dia){
   const f = FX_FORMATOS[cfg.formato];
   return `
     <div class="fx-sesion-card">
-      <div class="fx-sesion-top"><span class="fx-tag">⚡ ${escapeHtml(f.nombre)}</span><b>${escapeHtml(fxDuracionTexto(cfg, exs))}</b></div>
+      <div class="fx-sesion-top"><span class="fx-tag">⚡ ${abdomen?'Circuito de abdomen':escapeHtml(f.nombre)}</span><b>${escapeHtml(fxDuracionTexto(cfg, exs))}</b></div>
       <div class="fx-sesion-res">${escapeHtml(fxResumenTexto(cfg))}</div>
       <div class="fx-sesion-lista">${exs.map((e, i) => `<span><i>${i + 1}</i>${escapeHtml(e.nombre)}<em>${escapeHtml(fxTrabajoTexto(e, cfg))}</em></span>`).join('')}</div>
       <button type="button" class="btn fx-btn-iniciar" id="btn-fx-iniciar">▶ Iniciar ${escapeHtml(f.nombre.toLowerCase())} guiado</button>
@@ -905,7 +947,7 @@ function fxSesionCardHtml(dia){
 }
 function fxConectarSesionCard(dia){
   const b = document.getElementById('btn-fx-iniciar');
-  if(b) b.onclick = () => fxAbrirReproductor(dia);
+  if(b) b.onclick = () => fxAbrirReproductor(dia.abdomen||dia);
 }
 
 // ============================================================
@@ -1420,7 +1462,7 @@ async function guardarPlantilla(){
   if(!nombre || !filas.length){ showToast('Ponle un nombre a la plantilla y al menos un ejercicio'); return; }
   if(faltaTrabajo){
     rutinaDiaActivo = faltaTrabajo.d; rutinaExAbierto = `${faltaTrabajo.d}-${faltaTrabajo.e}`; renderRutinaDiasEditor();
-    showToast(`Completa los segundos o reps de «${faltaTrabajo.nombre}»`);
+    showToast(faltaTrabajo.mensaje ? faltaTrabajo.nombre : `Completa los segundos o reps de «${faltaTrabajo.nombre}»`);
     return;
   }
   const btn = document.getElementById('btn-guardar-rutina');
@@ -1856,6 +1898,7 @@ function renderRoutineDays(dias){
       <div class="routine-day-exercises">
         ${d.ejercicios.map((ex, index) => renderRoutineExercise(ex, index, d.ejercicios)).join('')}
       </div>
+      ${d.abdomen?`<div class="stc-abdomen-bloque"><h3>Circuito de abdomen</h3>${fxBannerHtml(d.abdomen)}<div class="routine-day-exercises">${d.abdomen.ejercicios.map((ex,i)=>renderRoutineExercise(ex,i,d.abdomen.ejercicios)).join('')}</div></div>`:''}
     </section>
   `).join('');
 }
@@ -2273,6 +2316,7 @@ async function renderAlumnoHome(){
       </div>
     ` : ''}
 
+    <div id="stc-protocolos-alumno"></div>
     <button class="btn-toggle-rutina section-measurements" id="btn-toggle-mediciones">
       <span class="toggle-label">${ICONS.activity} Mediciones corporales</span>
       ${toggleStateHtml()}
@@ -2306,6 +2350,7 @@ async function renderAlumnoHome(){
   if(teacherChat) document.getElementById('btn-teacher-chat').onclick = () => renderChat(teacherChat.id, renderAlumnoHome);
   if(teacherChat) document.getElementById('btn-ver-perfil-profe').onclick = () => renderPerfilProfesor(teacherChat.id, renderAlumnoHome);
   subscribeSocialNotifications(renderAlumnoHome);
+  stcCargarEstadoProtocolos(profile,rutina,document.getElementById('stc-protocolos-alumno')).catch(()=>{});
   document.getElementById('btn-nueva-sesion').onclick = () => iniciarNuevaSesion(rutina);
   wireToggle('btn-toggle-entrevista-inicial', 'entrevista-inicial-wrap', () => {
     renderEntrevista('entrevista-inicial-holder', profile.id, profile.entrevista_audio_url, profile.entrevista_fecha, true, profile.entrevista_audio_duracion_seg, profile.entrevista_excepcion);
@@ -2322,7 +2367,12 @@ async function renderAlumnoHome(){
     document.getElementById('btn-ver-mis-rutinas').onclick = () => renderHistorialRutinas(profile, renderAlumnoHome, false);
   }
   wireToggle('btn-toggle-calendario', 'calendar-holder');
-  wireToggle('btn-toggle-historial', 'sesiones-list');
+  let historialInicializado = false;
+  wireToggle('btn-toggle-historial', 'sesiones-list', () => {
+    if(historialInicializado) return;
+    renderSesionesList('sesiones-list', conSeries, false, renderAlumnoHome);
+    historialInicializado = true;
+  });
   if(conSeries.length){
     let progresoInicializado = false;
     wireToggle('btn-toggle-progreso', 'progreso-wrap', () => {
@@ -2343,7 +2393,7 @@ async function renderAlumnoHome(){
   if(!avisarRutinaNueva(rutina)) avisarLogrosNuevos(logros);
 
   renderCalendar('calendar-holder', fechas);
-  renderSesionesList('sesiones-list', conSeries, false, renderAlumnoHome);
+  
   animarRacha(streak);
 }
 
@@ -2445,10 +2495,12 @@ function descansoFormato(seg){
   seg = Math.max(0, Math.ceil(seg));
   return `${Math.floor(seg / 60)}:${String(seg % 60).padStart(2, '0')}`;
 }
-function descansoLeer(key){ try { return localStorage.getItem(key); } catch(e){ return null; } }
-function descansoGuardar(key, val){ try { if(val === null) localStorage.removeItem(key); else localStorage.setItem(key, String(val)); } catch(e){} }
+function descansoClave(key){ return `${key}:${profile?.id||'anon'}:${activeSesionId||'sin-sesion'}`; }
+function descansoLeer(key){ try { return localStorage.getItem(descansoClave(key)); } catch(e){ return null; } }
+function descansoGuardar(key, val){ try { if(val === null) localStorage.removeItem(descansoClave(key)); else localStorage.setItem(descansoClave(key), String(val)); } catch(e){} }
 
 function abrirSelectorDescanso(){
+  if(profile?.role === 'alumno') return stcIniciarDescansoEjercicio(ejercicioAbierto);
   if(window.UCKilo) window.UCKilo.prepararAudio();
   document.querySelector('.descanso-sheet')?.remove();
   let seg = Number(descansoLeer(DESCANSO_KEY_ELEGIDO)) || 90;
@@ -2486,6 +2538,19 @@ function abrirSelectorDescanso(){
     cerrar();
     descansoIniciar(seg);
   };
+}
+
+function stcDescansoAsignado(objetivo){
+  const raw=objetivo?.descanso_seg;
+  if(raw===null || raw===undefined || raw==='') return null;
+  const valor=Number(raw);
+  return Number.isFinite(valor) && valor>=0 ? valor : null;
+}
+function stcIniciarDescansoEjercicio(nombre){
+  const descanso=stcDescansoAsignado(regObjetivoDe(nombre||''));
+  if(descanso===null){ showToast('Tu profesor no definió descanso para este ejercicio'); return; }
+  if(descanso===0){ descansoDetener(); showToast('Este ejercicio no tiene descanso indicado'); return; }
+  descansoIniciar(descanso);
 }
 
 function descansoIniciar(seg){
@@ -2532,6 +2597,7 @@ function descansoConectar(){
     button.setAttribute('aria-expanded', String(!panel.hidden));
   };
   barra.querySelectorAll('[data-descanso-delta]').forEach(button => {
+    if(profile?.role==='alumno'){button.hidden=true;return;}
     button.onclick = () => {
       const pausa = Number(descansoLeer(DESCANSO_KEY_PAUSA));
       const fin = Number(descansoLeer(DESCANSO_KEY_FIN));
@@ -2560,9 +2626,11 @@ function descansoConectar(){
     descansoTick();
   };
   barra.querySelector('[data-descanso-reinicio]').onclick = () => {
-    descansoIniciar(Number(descansoLeer(DESCANSO_KEY_TOTAL)) || 90);
+    const total=Number(descansoLeer(DESCANSO_KEY_TOTAL));
+    if(total>0) descansoIniciar(total);
   };
   barra.querySelector('[data-descanso-saltar]').onclick = descansoDetener;
+  if(profile?.role==='alumno') barra.querySelector('[data-descanso-saltar]').hidden=true;
   barra.querySelector('[data-descanso-ok]').onclick = descansoDetener;
 }
 
@@ -3218,14 +3286,14 @@ async function iniciarGrabacionEntrevista(){
     return;
   }
   const chunks = [];
-  const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+  const mimeType = ['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus'].find(t=>MediaRecorder.isTypeSupported(t)) || '';
   entrevistaMediaRecorder = mimeType ? new MediaRecorder(entrevistaRecStream, { mimeType }) : new MediaRecorder(entrevistaRecStream);
   entrevistaMediaRecorder.ondataavailable = (e) => { if(e.data && e.data.size > 0) chunks.push(e.data); };
   entrevistaMediaRecorder.onstop = () => {
     entrevistaRecStream.getTracks().forEach(t => t.stop());
     entrevistaRecStream = null;
     const blob = new Blob(chunks, { type: entrevistaMediaRecorder.mimeType || 'audio/webm' });
-    const ext = (blob.type.split('/')[1] || 'webm').split(';')[0];
+    const ext = (blob.type.split('/')[1] || 'webm').split(';')[0].replace('mp4','m4a');
     const file = new File([blob], `entrevista-${Date.now()}.${ext}`, { type: blob.type });
     // Guardamos la duración medida por nuestro cronómetro ANTES de disparar el
     // "change" del input — el handler de ese evento (definido en renderEntrevista)
@@ -3279,12 +3347,21 @@ function extraerPathStorage(publicUrl, bucket){
 // reporte el propio navegador al cargar el audio, y si tampoco la tiene,
 // muestra "--:--" en vez de un número inventado o erróneo.
 function htmlReproductorAudio(audioUrl, duracionSeg){
+  let url;
+  try { url=new URL(audioUrl,location.origin); if(!['https:','http:','blob:'].includes(url.protocol)) return '<div class="empty">Audio no disponible.</div>'; }
+  catch(_){ return '<div class="empty">Audio no disponible.</div>'; }
+  const fuente=escapeHtml(url.href);
   return `
-    <div class="audio-player" data-duracion="${duracionSeg != null ? duracionSeg : ''}">
-      <audio preload="metadata" src="${audioUrl}"></audio>
-      <button type="button" class="audio-player-play" aria-label="Reproducir">${ICONS.play}</button>
-      <div class="audio-player-bar"><div class="audio-player-fill"></div></div>
-      <span class="audio-player-time">0:00 / ${duracionSeg != null ? formatMSS(duracionSeg) : '--:--'}</span>
+    <div class="stc-audio-entrevista">
+      <div class="audio-player" data-duracion="${Number(duracionSeg)||''}">
+        <audio preload="metadata" src="${fuente}" style="display:none"></audio>
+        <button type="button" class="audio-player-play" aria-label="Reproducir">${ICONS.play}</button>
+        <div class="audio-player-bar"><div class="audio-player-fill"></div></div>
+        <span class="audio-player-time">0:00 / ${duracionSeg != null ? formatMSS(duracionSeg) : '--:--'}</span>
+        <button type="button" class="btn-sm stc-audio-ampliar" aria-expanded="false">Ampliar</button>
+      </div>
+      <div class="stc-audio-opciones" hidden><a href="${fuente}" target="_blank" rel="noopener noreferrer">Abrir audio original</a><span>Usa los controles del reproductor para avanzar o ajustar la velocidad.</span></div>
+      <p class="stc-audio-error" role="status" hidden></p>
     </div>
   `;
 }
@@ -3302,7 +3379,30 @@ function inicializarReproductorAudio(contenedor){
   const bar = cont.querySelector('.audio-player-bar');
   const fill = cont.querySelector('.audio-player-fill');
   const timeEl = cont.querySelector('.audio-player-time');
+  const bloque=cont.parentElement;
+  const ampliar=cont.querySelector('.stc-audio-ampliar');
+  const opciones=bloque.querySelector('.stc-audio-opciones');
+  const aviso=bloque.querySelector('.stc-audio-error');
   let total = cont.dataset.duracion ? Number(cont.dataset.duracion) : null;
+  ampliar.onclick=()=>{
+    const abierto=ampliar.getAttribute('aria-expanded')!=='true';
+    ampliar.setAttribute('aria-expanded',String(abierto)); ampliar.textContent=abierto?'Minimizar':'Ampliar';
+    audio.controls=abierto; audio.style.display=abierto?'block':'none'; opciones.hidden=!abierto;
+    cont.classList.toggle('stc-audio-expandido',abierto);
+  };
+  let reintento=false;
+  const fallar=async()=>{
+    if(reintento) { aviso.hidden=false; aviso.textContent='No se pudo reproducir este audio. Prueba abrir el original; si persiste, informa a soporte.'; if(ampliar.getAttribute('aria-expanded')!=='true') ampliar.click(); return; }
+    reintento=true;
+    try{
+      const path=extraerPathStorage(audio.src,'entrevistas');
+      if(!path) throw Error('sin ruta');
+      const {data,error}=await sb.storage.from('entrevistas').createSignedUrl(path,3600);
+      if(error||!data?.signedUrl) throw error||Error('sin URL');
+      audio.src=data.signedUrl; opciones.querySelector('a').href=data.signedUrl; audio.load();
+      aviso.hidden=false; aviso.textContent='Audio recuperado. Pulsa reproducir nuevamente.';
+    }catch(_){ aviso.hidden=false; aviso.textContent='No se pudo cargar el audio. Prueba abrir el original o revisa los permisos de acceso.'; if(ampliar.getAttribute('aria-expanded')!=='true') ampliar.click(); }
+  };
 
   const actualizarTexto = () => {
     const actual = formatMSS(Math.floor(audio.currentTime || 0));
@@ -3324,17 +3424,18 @@ function inicializarReproductorAudio(contenedor){
     actualizarTexto();
   });
   audio.addEventListener('timeupdate', actualizarTexto);
+  audio.addEventListener('error', fallar);
   audio.addEventListener('play', () => { btnPlay.innerHTML = ICONS.pause; });
   audio.addEventListener('pause', () => { btnPlay.innerHTML = ICONS.play; });
   audio.addEventListener('ended', () => { btnPlay.innerHTML = ICONS.play; });
 
-  btnPlay.onclick = () => { audio.paused ? audio.play() : audio.pause(); };
+  btnPlay.onclick = async () => { if(!audio.paused){audio.pause();return;} try{await audio.play(); aviso.hidden=true;}catch(_){await fallar();} };
 
   const buscarPorPosicion = (clientX) => {
     if(!total) return;
     const rect = bar.getBoundingClientRect();
     const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    audio.currentTime = pct * total;
+    try{ audio.currentTime = pct * total; }catch(_){ return; }
     actualizarTexto();
   };
   bar.addEventListener('click', (e) => buscarPorPosicion(e.clientX));
@@ -3485,7 +3586,7 @@ async function guardarEntrevista(alumnoId, holderId){
   try{
     const ext = file.name.split('.').pop();
     const path = `${alumnoId}/${Date.now()}.${ext}`;
-    const { error: upErr } = await sb.storage.from('entrevistas').upload(path, file, { upsert: true });
+    const { error: upErr } = await sb.storage.from('entrevistas').upload(path, file, { upsert: true, ...(file.type?{contentType:file.type.split(';')[0]}:{}) });
     if(upErr){ showToast('No se pudo subir el audio'); btn.disabled = false; btn.innerHTML = `${ICONS.plus} Guardar entrevista`; return; }
     const entrevista_audio_url = sb.storage.from('entrevistas').getPublicUrl(path).data.publicUrl;
     const { error } = await sb.from('profiles').update({ entrevista_audio_url, entrevista_fecha: fechaInput.value, entrevista_audio_duracion_seg: duracionSeg, entrevista_excepcion: null }).eq('id', alumnoId);
@@ -3871,9 +3972,10 @@ function renderNuevaSesionForm(){
       </div>
     ` : ''}
 
-    ${fxSesionCardHtml(diaSeleccionadoObj)}
+    ${diaSeleccionadoObj?.abdomen?'':fxSesionCardHtml(diaSeleccionadoObj)}
     <div id="progreso-dia"></div>
     <div id="draft-exercises"></div>
+    ${diaSeleccionadoObj?.abdomen?fxSesionCardHtml(diaSeleccionadoObj):''}
 
     <div class="card reg-agregar">
       <div class="reg-agregar-titulo"><span class="reg-agregar-icono">${ICONS.plus}</span> Agregar ejercicio</div>
@@ -4242,7 +4344,7 @@ async function eliminarSetIndividual(idx, setId){
 
 async function agregarSetABloque(idx){
   const grupo = activeSesionExs[idx];
-  if(!grupo) return;
+  if(!grupo || grupo.guardando) return;
   const pesoEl = document.getElementById(`input-peso-${idx}`);
   const repsEl = document.getElementById(`input-reps-${idx}`);
   const notaEl = document.getElementById(`input-nota-${idx}`);
@@ -4260,8 +4362,11 @@ async function agregarSetABloque(idx){
 
   const btn = document.getElementById(`btn-serie-${idx}`);
   if(btn) btn.disabled = true;
+  grupo.guardando=true;
   const orden = activeSesionExs.reduce((acc,g)=>acc+g.sets.length,0);
-  const { data, error } = await sb.from('sesion_series').insert({
+  const sesionGuardada=activeSesionId;
+  let respuesta;
+  try { respuesta = await sb.from('sesion_series').insert({
     sesion_id: activeSesionId,
     ejercicio_nombre: grupo.nombre,
     peso: peso || 0,
@@ -4271,10 +4376,12 @@ async function agregarSetABloque(idx){
     tipo_serie: tipo_serie || null,
     lado: lado || null,
     orden
-  }).select().single();
+  }).select().single(); } catch(error){ respuesta={error}; } finally { grupo.guardando=false; }
+  const {data,error}=respuesta;
   if(btn) btn.disabled = false;
 
   if(error){ showToast('No se pudo guardar la serie, intenta de nuevo'); return; }
+  if(activeSesionId!==sesionGuardada) return;
 
   // Detecta un récord personal al instante, con el mismo criterio que se
   // usa para marcar los PR en el historial (peso > máximo previo de ese
@@ -4290,6 +4397,12 @@ async function agregarSetABloque(idx){
   data._isPR = esPR;
 
   grupo.sets.push(data);
+  if(profile?.role==='alumno'){
+    const objetivo=regObjetivoDe(grupo.nombre);
+    const descanso=stcDescansoAsignado(objetivo);
+    if(descanso>0) descansoIniciar(descanso);
+    else descansoDetener();
+  }
   // La próxima serie parte con los mismos números (se ajustan con − / +).
   grupo.repsSugeridas = reps;
   grupo.pesoSugerido = peso != null ? peso : grupo.pesoSugerido;
@@ -4819,7 +4932,7 @@ function descargarRutinaPDF(rutina, dias){
     y += 8;
   }
 
-  (dias || []).forEach(dia => {
+  (dias || []).flatMap(dia => dia.abdomen ? [dia, dia.abdomen] : [dia]).forEach(dia => {
     if(y > 265){ doc.addPage(); y = 20; }
     y += 4;
     doc.setFontSize(12);
@@ -4970,6 +5083,7 @@ async function renderHistorialRutinas(alumno, volverFn, permitirDuplicar){
 function rutinaComoPrefill(rutina){
   const dias = groupPorDia(rutina.rutina_ejercicios).map(d => ({
     nombre: d.nombre,
+    abdomen:d.abdomen?{circuito:d.abdomen.circuito,ejercicios:d.abdomen.ejercicios.map(ex=>({...ex}))}:null,
     ejercicios: d.ejercicios.map(ex => ({
       nombre: ex.nombre || '',
       series_objetivo: ex.series_objetivo != null ? String(ex.series_objetivo) : '',
@@ -5008,6 +5122,44 @@ function normalizarTexto(txt){
   return (txt || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 }
 
+async function cargarResumenAlumnos(alumnos){
+  if(!alumnos.length) return [];
+  const porId = new Map();
+  for(let i = 0; i < alumnos.length; i += 100){
+    const ids = alumnos.slice(i, i+100).map(a => a.id);
+    const {data,error} = await sb.from('profiles')
+      .select('id,ultima_sesion:sesiones!alumno_id(fecha),rutina_activa:rutinas!alumno_id(fecha),ultima_medicion:mediciones!alumno_id(fecha,tipo)')
+      .in('id',ids).eq('rutina_activa.activa',true)
+      .order('fecha',{referencedTable:'ultima_sesion',ascending:false}).limit(1,{referencedTable:'ultima_sesion'})
+      .order('fecha',{referencedTable:'rutina_activa',ascending:false}).limit(1,{referencedTable:'rutina_activa'})
+      .order('fecha',{referencedTable:'ultima_medicion',ascending:false}).limit(1,{referencedTable:'ultima_medicion'});
+    if(error || !data || data.length !== ids.length) return cargarResumenAlumnosIndividual(alumnos);
+    for(const fila of data) porId.set(fila.id, fila);
+  }
+  return alumnos.map(a => {
+    const fila = porId.get(a.id);
+    return { ...a, ultima:fila.ultima_sesion?.[0]?.fecha ?? null, rutinaFecha:fila.rutina_activa?.[0]?.fecha ?? null,
+      medicionFecha:fila.ultima_medicion?.[0]?.fecha ?? null, medicionTipo:fila.ultima_medicion?.[0]?.tipo ?? null };
+  });
+}
+
+async function cargarResumenAlumnosIndividual(alumnos){
+  return Promise.all(alumnos.map(async a => {
+    const [{ data }, { data: rutinaActiva }, { data: medData }] = await Promise.all([
+      sb.from('sesiones').select('fecha').eq('alumno_id', a.id).order('fecha', { ascending:false }).limit(1),
+      sb.from('rutinas').select('fecha').eq('alumno_id', a.id).eq('activa', true).maybeSingle(),
+      sb.from('mediciones').select('fecha, tipo').eq('alumno_id', a.id).order('fecha', { ascending:false }).limit(1)
+    ]);
+    return {
+      ...a,
+      ultima: data && data[0] ? data[0].fecha : null,
+      rutinaFecha: rutinaActiva ? rutinaActiva.fecha : null,
+      medicionFecha: medData && medData[0] ? medData[0].fecha : null,
+      medicionTipo: medData && medData[0] ? medData[0].tipo : null
+    };
+  }));
+}
+
 async function renderCoachHome(){
   if(profile?.role === 'asistente_protocolos') return window.STCAsistenteOnline?.homeProtocolos();
   if(profile?.role === 'asistente_online') return window.STCAsistenteOnline?.home();
@@ -5037,20 +5189,7 @@ async function renderCoachHome(){
     trainingNotificationsUnread = trainingUnreadRes.error ? 0 : (trainingUnreadRes.count || 0);
   }
 
-  const conUltima = await Promise.all((alumnos||[]).map(async a => {
-    const [{ data }, { data: rutinaActiva }, { data: medData }] = await Promise.all([
-      sb.from('sesiones').select('fecha').eq('alumno_id', a.id).order('fecha', { ascending:false }).limit(1),
-      sb.from('rutinas').select('fecha').eq('alumno_id', a.id).eq('activa', true).maybeSingle(),
-      sb.from('mediciones').select('fecha, tipo').eq('alumno_id', a.id).order('fecha', { ascending:false }).limit(1)
-    ]);
-    return {
-      ...a,
-      ultima: data && data[0] ? data[0].fecha : null,
-      rutinaFecha: rutinaActiva ? rutinaActiva.fecha : null,
-      medicionFecha: medData && medData[0] ? medData[0].fecha : null,
-      medicionTipo: medData && medData[0] ? medData[0].tipo : null
-    };
-  }));
+  const conUltima = await cargarResumenAlumnos(alumnos || []);
 
   const totalNoLeidos = Object.values(unreadByStudent).reduce((a, n) => a + n, 0);
   const nombreProfesor = (profesorId) => {
@@ -5637,7 +5776,7 @@ async function descargarPDFEstadoProtocolos(profesores, alumnos){
   encabezadoBanda('Estado de protocolos — panel general');
   doc.setFontSize(8.3);
   doc.setTextColor(110, 110, 110);
-  doc.text(`Generado el ${formatDateShort(todayStr())}  ·  Macrociclo vence a 30 días  ·  Medición vence a 2 meses  ·  Verde 90% o más  ·  Amarillo 85-89%  ·  Rojo bajo 85%`, marginX, 30);
+  doc.text(`Generado el ${formatDateShort(todayStr())}  ·  Macrociclo vence a 1 mes  ·  Medición vence a 2 meses  ·  Verde 90% o más  ·  Amarillo 85-89%  ·  Rojo bajo 85%`, marginX, 30);
   doc.setTextColor(26, 29, 28);
 
   let y = 38;
@@ -5953,7 +6092,12 @@ async function renderCoachAlumnoDetail(alumnoId, volver){
     });
   }
   wireToggle('btn-toggle-calendario', 'calendar-holder');
-  wireToggle('btn-toggle-historial', 'sesiones-list');
+  let historialInicializado = false;
+  wireToggle('btn-toggle-historial', 'sesiones-list', () => {
+    if(historialInicializado) return;
+    renderSesionesList('sesiones-list', conSeries, true, () => renderCoachAlumnoDetail(alumnoId), soloObservador);
+    historialInicializado = true;
+  });
   renderCalendar('calendar-holder', fechas);
   if(rutina && !soloObservador){
     document.getElementById('btn-editar-rutina').onclick = () => {
@@ -5995,7 +6139,7 @@ async function renderCoachAlumnoDetail(alumnoId, volver){
       }
     };
   }
-  renderSesionesList('sesiones-list', conSeries, true, () => renderCoachAlumnoDetail(alumnoId), soloObservador);
+  
 
   const btnClaveTemp = document.getElementById('btn-clave-temporal');
   if(btnClaveTemp){
@@ -6190,7 +6334,7 @@ function renderRutinaEditor(alumno, prefill, editingRutinaId, returnFn, plantill
     return;
   }
   rutinaEditorDias = (prefill && prefill.dias && prefill.dias.length)
-    ? prefill.dias.map(d => ({ nombre: d.nombre, ejercicios: d.ejercicios.map(ex => ({...ex})), circuito: fxDeDia(d) }))
+    ? prefill.dias.map(d => ({ nombre: d.nombre, ejercicios: d.ejercicios.map(ex => ({...ex})), circuito: fxDeDia(d), abdomen:d.abdomen?JSON.parse(JSON.stringify(d.abdomen)):null }))
     : [{ nombre: 'Día 1', ejercicios: [], circuito: plantilla && FX_FORMATOS[plantilla] ? fxDefaults(plantilla) : null }];
   rutinaEditorDias.forEach(di => { di.ejercicios = di.ejercicios.filter(r => (r.nombre || '').trim()); });
   if(diasRecuperados) rutinaEditorDias = diasRecuperados;
@@ -6290,9 +6434,30 @@ function renderRutinaDiasEditor(){
         <button type="button" class="red-btn-agregar" onclick="abrirBuscadorRutina(${d})">＋ Agregar ejercicio</button>
         <button type="button" class="red-btn-lupa" onclick="abrirBuscadorRutina(${d})" aria-label="Buscar ejercicio">${ICONS.search}</button>
       </div>
+      ${stcAbdomenEditor(d)}
     </div>
     ${agregarDia}`;
   redAjustarTabs(holder);
+}
+function stcAbdomenEditor(d){
+  const bloque=rutinaEditorDias[d].abdomen;
+  if(!bloque) return `<button type="button" class="btn-sm stc-abdomen-bloque" onclick="stcActivarAbdomen(${d})">＋ Agregar circuito de abdomen</button>`;
+  const cfg=bloque.circuito;
+  const num=(k,t)=>`<label>${t}<input type="number" min="${FX_LIMITES[k][0]}" max="${FX_LIMITES[k][1]}" value="${cfg[k]}" onchange="stcAbdomenConfig(${d},'${k}',this)"></label>`;
+  return `<section class="stc-abdomen-bloque"><h3>Circuito de abdomen</h3><p class="sub">Se realiza después del trabajo de fuerza.</p><div class="stc-abdomen-config">${num('vueltas','Vueltas')}${num('descanso_ej','Descanso entre ejercicios (s)')}${num('descanso_vuelta','Descanso entre vueltas (s)')}</div>
+    ${bloque.ejercicios.map((e,i)=>`<div class="stc-abdomen-ej"><b>${escapeHtml(e.nombre)}</b><div class="stc-abdomen-config"><label>Trabajo<input type="number" min="1" max="900" value="${escapeHtml(String(e.reps_objetivo||''))}" oninput="rutinaEditorDias[${d}].abdomen.ejercicios[${i}].reps_objetivo=this.value"></label><label>Unidad<select onchange="rutinaEditorDias[${d}].abdomen.ejercicios[${i}].unidad_objetivo=this.value"><option value="seg" ${esSeg(e.unidad_objetivo)?'selected':''}>Segundos</option><option value="reps" ${!esSeg(e.unidad_objetivo)?'selected':''}>Repeticiones</option></select></label><button class="btn-sm" type="button" onclick="stcQuitarEjAbdomen(${d},${i})">Quitar</button></div></div>`).join('')}
+    <button class="btn-sm" type="button" onclick="stcElegirAbdomen(${d})">＋ Agregar ejercicio abdominal</button> <button class="link-btn" type="button" onclick="stcQuitarAbdomen(${d})">Quitar circuito</button></section>`;
+}
+function stcActivarAbdomen(d){rutinaEditorDias[d].abdomen={circuito:fxDefaults('circuito'),ejercicios:[]};renderRutinaDiasEditor();}
+function stcQuitarAbdomen(d){if(confirm('¿Quitar el circuito de abdomen de este día?')){rutinaEditorDias[d].abdomen=null;renderRutinaDiasEditor();}}
+function stcQuitarEjAbdomen(d,i){rutinaEditorDias[d].abdomen.ejercicios.splice(i,1);renderRutinaDiasEditor();}
+function stcAbdomenConfig(d,k,input){const lim=FX_LIMITES[k];if(input.value==='') return;const n=Math.min(lim[1],Math.max(lim[0],Number(input.value)));rutinaEditorDias[d].abdomen.circuito[k]=n;input.value=n;STCBorradores.persistir();}
+function stcElegirAbdomen(d){
+  const capa=document.createElement('div');capa.className='red-buscador';
+  capa.innerHTML=`<div class="red-sheet"><div class="red-sheet-head"><span>Ejercicios de abdomen</span><button class="red-listo" type="button">Listo</button></div><div class="red-search"><input type="search" placeholder="Buscar ejercicio" aria-label="Buscar ejercicio abdominal"></div><div class="red-res"></div></div>`;
+  document.body.appendChild(capa);const input=capa.querySelector('input'),res=capa.querySelector('.red-res');
+  const cerrar=()=>{capa.remove();renderRutinaDiasEditor();};capa.querySelector('button').onclick=cerrar;capa.onclick=e=>{if(e.target===capa)cerrar();};
+  const pintar=()=>{const q=normalizeExerciseName(input.value);const lista=EXERCISE_BANK.filter(e=>q?[e.name,e.group,...(e.aliases||[])].some(t=>normalizeExerciseName(t).includes(q)):/abdomen|core|abdominal/.test(normalizeExerciseName(e.group))).slice(0,100);res.innerHTML=lista.map(e=>`<button type="button" class="red-item" data-nombre="${escapeHtml(e.name)}"><span class="red-item-txt"><b>${escapeHtml(e.name)}</b><small>${escapeHtml(e.group)}</small></span><span>＋</span></button>`).join('');res.querySelectorAll('button').forEach(b=>b.onclick=()=>{const nombre=b.dataset.nombre;const ejercicios=rutinaEditorDias[d].abdomen.ejercicios;if(ejercicios.some(e=>normalizeExerciseName(e.nombre)===normalizeExerciseName(nombre))){showToast('Este ejercicio ya está en el circuito');return;}ejercicios.push({nombre,reps_objetivo:'',unidad_objetivo:'seg',peso_objetivo:'',nota:''});cerrar();});};input.oninput=pintar;pintar();input.focus();
 }
 function redAjustarTabs(holder){
   const tb = holder.querySelector('.red-tabs');
@@ -6554,7 +6719,7 @@ function filasDesdeEditorRutina(){
         series_plan: UCCargas.clonar(UCCargas.plan(r)),
         superserie_id: cfg ? null : STCSuperseries.idValido(r,dia.ejercicios),
         nota: (r.nota || '').trim() || null,
-        descanso_seg: r.descanso_seg ? Number(r.descanso_seg) : null,
+        descanso_seg: stcDescansoAsignado(r),
         tipo_serie_objetivo: (r.tipo_serie_objetivo || '').trim() || null,
         lado_objetivo: (r.lado_objetivo || '').trim() || null,
         dia_nombre: nombreDia,
@@ -6562,6 +6727,16 @@ function filasDesdeEditorRutina(){
         orden: ei
       });
     });
+    if(dia.abdomen && !cfg){
+      const c = fxNormalizar(dia.abdomen.circuito);
+      if(!dia.ejercicios.some(e => e.nombre.trim()) && !faltaTrabajo) faltaTrabajo = {d:di, e:0, nombre:'Agrega un ejercicio de fuerza antes del circuito de abdomen', mensaje:true};
+      if(!dia.abdomen.ejercicios.length && !faltaTrabajo) faltaTrabajo = {d:di, e:0, nombre:'Agrega ejercicios al circuito de abdomen', mensaje:true};
+      dia.abdomen.ejercicios.forEach((r,i)=>{
+        const trabajo = Number(r.reps_objetivo);
+        if((!Number.isInteger(trabajo) || trabajo < 1 || trabajo > 900) && !faltaTrabajo) faltaTrabajo = {d:di, e:0, nombre:r.nombre+' (abdomen)'};
+        filas.push({nombre:r.nombre,series_objetivo:c.vueltas,reps_objetivo:String(fxNum(r.reps_objetivo)||''),unidad_objetivo:esSeg(r.unidad_objetivo)?'seg':'reps',peso_objetivo:null,nota:null,descanso_seg:c.descanso_ej,dia_nombre:nombreDia,dia_orden:di,orden:dia.ejercicios.length+i,circuito:{...c,bloque:'abdomen'}});
+      });
+    }
   });
   return { filas, faltaTrabajo };
 }
@@ -6576,7 +6751,7 @@ async function guardarRutina(alumno){
   if(!nombre || !filas.length){ showToast('Ponle un nombre al programa y al menos un ejercicio en algún día'); return; }
   if(faltaTrabajo){
     rutinaDiaActivo = faltaTrabajo.d; rutinaExAbierto = `${faltaTrabajo.d}-${faltaTrabajo.e}`; renderRutinaDiasEditor();
-    showToast(`Completa los segundos o reps de «${faltaTrabajo.nombre}»`);
+    showToast(faltaTrabajo.mensaje ? faltaTrabajo.nombre : `Completa los segundos o reps de «${faltaTrabajo.nombre}»`);
     return;
   }
 
@@ -6584,35 +6759,63 @@ async function guardarRutina(alumno){
   btn.disabled = true; btn.textContent = 'Guardando...';
 
   if(rutinaEditorId){
-    // Si la rutina activa cambia, la versión anterior queda guardada en "Rutinas anteriores"
-    // y la rutina cuenta como al día (su fecha pasa a hoy).
-    const cambiosRutina = { nombre, objetivo: objetivo || null };
-    try{
-      const { data: previa } = await sb.from('rutinas').select('*, rutina_ejercicios(*)').eq('id', rutinaEditorId).maybeSingle();
-      if(previa && previa.activa){
-        const norm = v => (v && typeof v === 'object') ? STCSuperseries.serializar(v) : String(v == null ? '' : v);
-        const firma = rows => (rows || []).slice().sort((a, b) => ((a.dia_orden||0) - (b.dia_orden||0)) || ((a.orden||0) - (b.orden||0)))
-          .map(r => ['nombre','series_objetivo','reps_objetivo','unidad_objetivo','peso_objetivo','nota','descanso_seg','tipo_serie_objetivo','lado_objetivo','dia_nombre','circuito','series_plan','superserie_id'].map(k => norm(r[k])).join('|')).join('~');
-        const cambio = previa.nombre !== nombre || (previa.objetivo || '') !== (objetivo || '') || firma(previa.rutina_ejercicios) !== firma(filas);
-        if(cambio){
-          cambiosRutina.fecha = todayStr();
-          const { id: _viejoId, rutina_ejercicios: ejViejos, ...resto } = previa;
-          const { data: copia, error: errCopia } = await sb.from('rutinas').insert({ ...resto, activa: false }).select('id').single();
-          if(!errCopia && copia){
-            const { error: errCopiaEj } = await sb.from('rutina_ejercicios').insert((ejViejos || []).map(({ id: _ejId, ...e }) => ({ ...e, rutina_id: copia.id })));
-            if(errCopiaEj) await sb.from('rutinas').delete().eq('id', copia.id);
-          }
+    const id = rutinaEditorId;
+    const campos = ['dia_orden','orden','nombre','series_objetivo','reps_objetivo','unidad_objetivo','peso_objetivo','nota','descanso_seg','tipo_serie_objetivo','lado_objetivo','dia_nombre','circuito','series_plan','superserie_id'];
+    const firma = filas => JSON.stringify((filas || []).slice()
+      .sort((a,b) => ((a.dia_orden||0)-(b.dia_orden||0)) || ((a.orden||0)-(b.orden||0)))
+      .map(f => campos.map(k => f[k] && typeof f[k] === 'object' ? STCSuperseries.serializar(f[k]) : String(f[k] ?? ''))));
+    const {data:previa,error:errorLectura} = await sb.from('rutinas')
+      .select('*,rutina_ejercicios(*)').eq('id',id).eq('alumno_id',alumno.id).maybeSingle();
+    if(errorLectura || !previa){
+      showToast('No se pudo comprobar la rutina. Se conservó el borrador.');
+      btn.disabled = false; btn.textContent = 'Guardar cambios'; return;
+    }
+    const ejerciciosAnteriores = previa.rutina_ejercicios || [];
+    const cambiaronEjercicios = firma(ejerciciosAnteriores) !== firma(filas);
+    const cambios = cambiaronEjercicios || previa.nombre !== nombre || (previa.objetivo || '') !== objetivo;
+    if(!cambios){
+      STCBorradores.limpiar(borradorGuardado);
+      rutinaEditorId = null; const volver = rutinaEditorReturn; rutinaEditorReturn = null; volver();
+      return;
+    }
+    let idsNuevos = [];
+    try {
+      if(previa.activa){
+        const {id:_id,rutina_ejercicios:_ejercicios,...datosAnteriores} = previa;
+        const {data:copia,error:errorCopia} = await sb.from('rutinas').insert({...datosAnteriores,activa:false}).select('id').single();
+        if(errorCopia || !copia) throw errorCopia || new Error('No se pudo conservar la rutina anterior');
+        if(ejerciciosAnteriores.length){
+          const {error} = await sb.from('rutina_ejercicios').insert(ejerciciosAnteriores.map(({id:_id,...f})=>({...f,rutina_id:copia.id})));
+          if(error){await sb.from('rutinas').delete().eq('id',copia.id);throw error;}
         }
       }
-    }catch(_e){ console.warn('No se pudo guardar la versión anterior de la rutina', _e); }
-    const { error: errUpd } = await sb.from('rutinas')
-      .update(cambiosRutina)
-      .eq('id', rutinaEditorId);
-    if(errUpd){ showToast('No se pudo actualizar la rutina'); btn.disabled=false; btn.textContent='Guardar cambios'; return; }
-
-    await sb.from('rutina_ejercicios').delete().eq('rutina_id', rutinaEditorId);
-    const { error: errIns } = await sb.from('rutina_ejercicios').insert(filas.map(f => ({ ...f, rutina_id: rutinaEditorId })));
-    if(errIns){ showToast(/circuito/i.test(errIns.message || '') ? 'Falta activar las rutinas funcionales en la base de datos' : 'No se pudieron guardar los ejercicios'); btn.disabled=false; btn.textContent='Guardar cambios'; return; }
+      if(cambiaronEjercicios){
+        const {data:insertadas,error} = await sb.from('rutina_ejercicios').insert(filas.map(f=>({...f,rutina_id:id}))).select('id');
+        if(error) throw error;
+        idsNuevos = (insertadas || []).map(f=>f.id);
+        if(idsNuevos.length !== filas.length) throw new Error('Faltan ejercicios por confirmar');
+      }
+      const datos = {nombre, objetivo:objetivo || null, ...(previa.activa?{fecha:todayStr()}:{})};
+      const {data:actualizada,error:errorActualizar} = await sb.from('rutinas').update(datos)
+        .eq('id',id).eq('activa',previa.activa).select('id').maybeSingle();
+      if(errorActualizar || !actualizada) throw errorActualizar || new Error('La rutina activa cambió');
+      if(cambiaronEjercicios && ejerciciosAnteriores.length){
+        const idsAnteriores = ejerciciosAnteriores.map(f=>f.id);
+        const {error:errorRetirar} = await sb.from('rutina_ejercicios').delete().eq('rutina_id',id).in('id',idsAnteriores);
+        if(errorRetirar) throw errorRetirar;
+      }
+    }catch(err){
+      if(idsNuevos.length && ejerciciosAnteriores.length){
+        const idsAnteriores = ejerciciosAnteriores.map(f => f.id);
+        const {data:restantes,error:errorVerificar} = await sb.from('rutina_ejercicios').select('id').eq('rutina_id',id).in('id',idsAnteriores);
+        if(!errorVerificar && restantes?.length === idsAnteriores.length){
+          await sb.from('rutina_ejercicios').delete().eq('rutina_id',id).in('id',idsNuevos);
+        }
+      }
+      console.warn('Error guardando los cambios de rutina',err);
+      showToast('No se pudieron guardar todos los cambios. Se conservó el borrador.');
+      btn.disabled = false; btn.textContent = 'Guardar cambios'; return;
+    }
 
     if(profile.role !== 'alumno' && alumno.id !== profile.id){
       mostrarRutinaEnviada(alumno.nombre, true);
@@ -8618,3 +8821,4 @@ boot().finally(() => {
   setTimeout(hideSplash, wait);
 });
 initIOSInstallBanner();
+

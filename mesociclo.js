@@ -204,19 +204,30 @@
     }catch(_e){ _ok = false; }
     return _ok;
   }
-  const celdaBase = () => ({ series:'3', reps:'10', peso:'', descanso:'', rir:'', nota:'' });
+  const celdaBase = () => ({ series:'', reps:'', peso:'', descanso:'', rir:'', nota:'' });
   function planNuevo(semanas, dias){
     return {
       dias: Array.from({ length: dias }, (_, i) => ({ nombre: 'Día ' + (i + 1), ejercicios: [] })),
-      prog: { modo:'kg', paso:2.5, factor:0.8, descarga:[] }
+      prog: { modo:'manual', paso:2.5, factor:0.8, descarga:[] }
     };
   }
   function ejNuevo(nombre, semanas){
-    return { nombre, tipo:'', lado:'', nota:'', semanas: Array.from({ length: semanas }, () => celdaBase()) };
+    return { nombre, tipo:'', lado:'', nota:'', semanas: Array.from({ length: semanas }, (_, i) => ({ ...celdaBase(), ...(i ? { heredados: ['series','reps','descanso','series_plan'] } : {}) })) };
+  }
+  function editarPrescripcion(e, w, campo, valor){
+    const c = e.semanas[w - 1];
+    c[campo] = valor;
+    if(!['series','reps','descanso','series_plan'].includes(campo)) return;
+    if(Array.isArray(c.heredados)) c.heredados = c.heredados.filter(k => k !== campo);
+    for(let i = w; i < e.semanas.length; i++){
+      const siguiente = e.semanas[i];
+      if(!Array.isArray(siguiente.heredados) || !siguiente.heredados.includes(campo)) break;
+      siguiente[campo] = valor == null ? valor : clon(valor);
+    }
   }
   function normalizarPlan(m){
     const p = (m.plan && typeof m.plan === 'object') ? m.plan : {};
-    p.prog = Object.assign({ modo:'kg', paso:2.5, factor:0.8, descarga:[] }, p.prog || {});
+    p.prog = Object.assign({ modo:'manual', paso:2.5, factor:0.8, descarga:[] }, p.prog || {});
     if(!Array.isArray(p.prog.descarga)) p.prog.descarga = [];
     p.dias = Array.isArray(p.dias) && p.dias.length ? p.dias : [{ nombre:'Día 1', ejercicios:[] }];
     p.dias.forEach(d => {
@@ -262,10 +273,10 @@
           const f = Number(pr.factor) || 0.8;
           const nn = numPeso(ultNormal);
           c.peso = fmtPeso(redondear(nn * f), unidadPeso(ultNormal));
-          c.series = String(Math.max(1, Math.round((Number(base.series) || 3) * 0.7)));
+          if(Number(base.series) > 0) c.series = String(Math.max(1, Math.round(Number(base.series) * 0.7)));
         } else {
           ultNormal = siguientePeso(ultNormal, pr);
-          c.peso = ultNormal; c.series = base.series;
+          c.peso = ultNormal;
         }
       }
     }));
@@ -286,12 +297,13 @@
     return Math.floor(d / 7) + 1; // puede pasar de m.semanas (= terminado) o ser < 1 (aún no empieza)
   }
   const semanaActual = (m) => Math.max(1, Math.min(m.semanas, semanaPorFecha(m)));
-  function filasDeSemana(plan, w){
+  function filasDeSemana(plan, w, estricta = false){
     const filas = [];
     plan.dias.forEach((d, di) => {
       const nombreDia = (d.nombre || '').trim() || ('Día ' + (di + 1));
       d.ejercicios.filter(e => (e.nombre || '').trim()).forEach((e, ei) => {
         const c = e.semanas[w - 1] || celdaBase();
+        if(estricta && (!Number.isInteger(Number(c.series)) || Number(c.series)<1 || !String(c.reps || '').trim())) throw new Error(`Completa series y repeticiones de ${e.nombre} en semana ${w}`);
         const peso = String(c.peso || '').trim();
         const notas = [String(c.nota || '').trim(), String(c.rir || '').trim() ? 'RIR ' + String(c.rir).trim() : '', String(e.nota || '').trim()].filter(Boolean).join(' · ');
         filas.push({
@@ -319,7 +331,7 @@
   // ---------------------------------------------------------------- aplicar una semana como rutina del alumno
   async function aplicarSemana(m, w, opts){
     opts = opts || {};
-    const filas = filasDeSemana(m.plan, w);
+    const filas = filasDeSemana(m.plan, w, true);
     if(!filas.length) throw new Error('El mesociclo no tiene ejercicios en la semana ' + w);
     const { data: rutina, error } = await sb.from('rutinas').insert({
       alumno_id: m.alumno_id, nombre: `${m.nombre} · Semana ${w}`, objetivo: m.objetivo || null, activa: false, fecha: hoyStr(),
@@ -328,13 +340,43 @@
     if(error || !rutina) throw new Error('No se pudo crear la rutina de la semana ' + w);
     const { error: eEj } = await sb.from('rutina_ejercicios').insert(filas.map(f => ({ ...f, rutina_id: rutina.id })));
     if(eEj){ await sb.from('rutinas').delete().eq('id', rutina.id); throw new Error('No se pudieron guardar los ejercicios'); }
-    const { error: eDes } = await sb.from('rutinas').update({ activa: false }).eq('alumno_id', m.alumno_id).eq('activa', true).neq('id', rutina.id);
-    if(eDes){ await sb.from('rutinas').delete().eq('id', rutina.id); throw new Error('No se pudo activar la rutina'); }
-    const { error: eAct } = await sb.from('rutinas').update({ activa: true }).eq('id', rutina.id);
-    if(eAct) throw new Error('La rutina se guardó pero no pudo activarse');
-    const { error: eM } = await sb.from('mesociclos').update({ semana_aplicada: w, rutina_id: rutina.id, updated_at: new Date().toISOString() }).eq('id', m.id);
-    if(eM) throw new Error('No se pudo registrar la semana aplicada');
-    m.semana_aplicada = w; m.rutina_id = rutina.id;
+    let anteriores = [];
+    let activaNueva = false;
+    try{
+      const {data: previas, error: errorPrevias} = await sb.from('rutinas').select('id')
+        .eq('alumno_id', m.alumno_id).eq('activa', true);
+      if(errorPrevias) throw errorPrevias;
+      const ids = (previas || []).map(r => r.id);
+      if(ids.length){
+        const {data: desactivadas, error: errorDesactivar} = await sb.from('rutinas')
+          .update({activa:false}).in('id', ids).eq('activa', true).select('id');
+        if(errorDesactivar) throw errorDesactivar;
+        anteriores = (desactivadas || []).map(r => r.id);
+        if(anteriores.length !== ids.length) throw new Error('La rutina activa cambió durante el guardado.');
+      }
+      const {data: activada, error: errorActivar} = await sb.from('rutinas')
+        .update({activa:true}).eq('id', rutina.id).select('id').maybeSingle();
+      if(errorActivar || !activada) throw errorActivar || new Error('No se pudo activar la semana.');
+      activaNueva = true;
+      const marca = new Date().toISOString();
+      let guardarSemana = sb.from('mesociclos').update({semana_aplicada:w, rutina_id:rutina.id, updated_at:marca}).eq('id',m.id);
+      if(m.updated_at) guardarSemana = guardarSemana.eq('updated_at',m.updated_at);
+      const {data: guardada, error: errorSemana} = await guardarSemana.select('updated_at').maybeSingle();
+      if(errorSemana || !guardada) throw errorSemana || new Error('Otra sesión actualizó el mesociclo.');
+      m.updated_at = guardada.updated_at;
+      m.semana_aplicada = w;
+      m.rutina_id = rutina.id;
+    }catch(err){
+      if(activaNueva) await sb.from('rutinas').update({activa:false}).eq('id', rutina.id);
+      if(anteriores.length){
+        const {data: activas, error: errorActivas} = await sb.from('rutinas').select('id').eq('alumno_id',m.alumno_id).eq('activa',true).limit(1);
+        if(!errorActivas && !activas?.length){
+          const {error: errorRestaurar} = await sb.from('rutinas').update({activa:true}).in('id', anteriores);
+          if(errorRestaurar) console.error('No se pudo restablecer la rutina anterior', errorRestaurar);
+        }
+      }
+      throw err;
+    }
     if(!opts.silencioso){ try{ avisarPush({ tipo:'rutina', rutina_id: rutina.id, actualizada: w > 1 || !!opts.actualizada }); }catch(_e){} }
     return rutina;
   }
@@ -444,11 +486,19 @@
     const original = clon(m);
     const borrador = entrada || STCBorradores.abrir('mesociclo', m.alumno_id, m.id);
     const datos = borrador?.datos;
-    if(datos?.plan) m = { ...m, ...datos.plan };
-    E = { m, semana: 1, dia: 0, sucio: !!nuevo || !!datos?.plan, volver, firmaInicial: original.id ? firmaSemana(original.plan, original.semana_aplicada || 1) : null, nuevo: !!nuevo, alumno: alumno || null, borrador, original, recuperado:!!datos?.plan };
-    if(datos?.plan){
-      E.semana = Math.max(1, Math.min(m.semanas, Number(datos.semana) || 1));
-      E.dia = Math.max(0, Math.min(m.plan.dias.length - 1, Number(datos.dia) || 0));
+    const revision = m.id ? JSON.stringify([m.nombre, m.objetivo, m.semanas, m.inicio, m.plan]) : null;
+    if(datos?.plan && m.id && datos.revision !== revision){
+      if(!confirm('Este borrador puede ser de una versión anterior. ¿Quieres recuperarlo para revisarlo? Revisa todas las semanas antes de guardar.')){
+        if(!confirm('¿Descartar el borrador anterior? Al cancelar, se conserva.')) return;
+        STCBorradores.limpiar(borrador);
+      }
+    }
+    const recuperado = borrador?.datos;
+    if(recuperado?.plan) m = { ...m, ...recuperado.plan };
+    E = { m, semana: 1, dia: 0, sucio: !!nuevo || !!recuperado?.plan, volver, firmaInicial: original.id ? firmaSemana(original.plan, original.semana_aplicada || 1) : null, nuevo: !!nuevo, alumno: alumno || null, borrador, original, revision, recuperado:!!recuperado?.plan };
+    if(recuperado?.plan){
+      E.semana = Math.max(1, Math.min(m.semanas, Number(recuperado.semana) || 1));
+      E.dia = Math.max(0, Math.min(m.plan.dias.length - 1, Number(recuperado.dia) || 0));
     } else if(m.alumno_id && m.estado === 'activo') E.semana = m.semana_aplicada || semanaActual(m);
     pintarEditor();
   }
@@ -509,6 +559,7 @@
       <div class="ms-dias" id="ms-dias">${p.dias.map((d, i) => `<button type="button" class="ms-dia ${i === E.dia ? 'on' : ''}" data-d="${i}">${esc(d.nombre || 'Día ' + (i + 1))}</button>`).join('')}<button type="button" class="ms-dia add" id="ms-adddia">＋ Día</button></div>
       <div class="ms-diahead"><input type="text" id="ms-dianombre" class="ms-in-d" maxlength="60" value="${esc(dia.nombre)}" aria-label="Nombre del día"><button type="button" class="ms-more" id="ms-diamas" aria-label="Más opciones del día">⋯</button></div>
       <div class="ms-exs" id="ms-exs">${dia.ejercicios.length ? dia.ejercicios.map((e, i) => cardEjercicio(e, i, w, dia)).join('') : '<div class="ms-vacio" style="border:0;margin:0">Este día aún no tiene ejercicios.</div>'}</div>
+      ${asignado && m.id && m.estado === 'activo' && w !== m.semana_aplicada ? '<button type="button" class="ms-chipb" id="ms-activar">Guardar y activar semana '+w+'</button>' : ''}
       <div class="ms-row2"><button type="button" class="ms-chipb" id="ms-copiar">⧉ Copiar semana</button><button type="button" class="ms-chipb" id="ms-addex">＋ Agregar ejercicio</button></div>
       <p class="ms-note">Cada ejercicio muestra su foto y un botón para ver el video de la técnica. Lo que cambia respecto a la semana anterior se marca en amarillo.</p>
       ${E.borrador ? `<div id="ms-borrador">${STCBorradores.html(E.recuperado)}</div>` : ''}
@@ -519,7 +570,7 @@
     if(editor.borrador){
       STCBorradores.montar(editor.borrador, $id('ms-borrador'), () => {
         const {nombre, objetivo, semanas, inicio, plan} = editor.m;
-        return {plan:{...(!editor.m.id ? {alumno_id:editor.m.alumno_id, estado:editor.m.estado} : {}), nombre, objetivo, semanas, inicio, plan}, semana:editor.semana, dia:editor.dia};
+        return {plan:{...(!editor.m.id ? {alumno_id:editor.m.alumno_id, estado:editor.m.estado} : {}), nombre, objetivo, semanas, inicio, plan}, revision:editor.revision, semana:editor.semana, dia:editor.dia};
       }, () => editor.nuevo ? pedirDatosIniciales(editor.volver, editor.alumno) : abrirEditor(editor.original, editor.volver, false, editor.alumno));
       if(editor.sucio && !editor.recuperado && editor.nuevo && !editor.borrador.datos?.plan){
         editor.borrador.inicial = null;
@@ -540,6 +591,10 @@
     $id('ms-objetivo').oninput = (ev) => { m.objetivo = ev.target.value.trim() || null; sucio(); };
     document.querySelectorAll('#ms-sems [data-w]').forEach(b => b.onclick = () => { E.semana = parseInt(b.dataset.w, 10); pintarEditor(); });
     const add = $id('ms-addsem'); if(add) add.onclick = agregarSemana;
+    const activar = $id('ms-activar');
+    if(activar) activar.onclick = () => {
+      if(confirm('¿Guardar y reemplazar la rutina activa por la semana '+w+'?')) guardar(false, w);
+    };
     $id('ms-copiar').onclick = copiarSemana;
     $id('ms-descarga').onclick = () => {
       const d = p.prog.descarga || (p.prog.descarga = []);
@@ -559,7 +614,7 @@
     document.querySelectorAll('#ms-exs .ms-ex').forEach(card => {
       const i = parseInt(card.dataset.e, 10), e = p.dias[E.dia].ejercicios[i];
       card.querySelectorAll('input[data-k]').forEach(inp => {
-        inp.oninput = () => { e.semanas[w - 1][inp.dataset.k] = inp.dataset.k==='peso' ? UCCargas.leerTexto(inp.value) : inp.value; sucio(); };
+        inp.oninput = () => { editarPrescripcion(e, w, inp.dataset.k, inp.dataset.k==='peso' ? UCCargas.leerTexto(inp.value) : inp.value); sucio(); };
         if(inp.dataset.k === 'peso') inp.dataset.prev = e.semanas[w-1].peso;
         inp.onchange = () => { // marca cambios contra la semana anterior sin perder el foco
           inp.classList.toggle('cam', cambiaVsAnterior(e, w, inp.dataset.k));
@@ -583,7 +638,7 @@
       });
       card.querySelector('[data-super]').onclick=()=>STCSuperseries.elegir(p.dias[E.dia].ejercicios,i,()=>{sucio();pintarEditor();});
       card.querySelector('[data-series]').onclick = () => {
-        const c=e.semanas[w-1]; UCCargas.editar({nombre:e.nombre,series_objetivo:c.series,reps_objetivo:c.reps,peso_objetivo:c.peso,series_plan:c.series_plan}, p=>{ c.series_plan=p; if(p){c.series=String(p.length);c.reps=p[0].reps;c.peso=p[0].peso_kg==null?'':p[0].peso_kg+' kg';} sucio();pintarEditor(); });
+        const c=e.semanas[w-1]; UCCargas.editar({nombre:e.nombre,series_objetivo:c.series,reps_objetivo:c.reps,peso_objetivo:c.peso,series_plan:c.series_plan}, p=>{ editarPrescripcion(e,w,'series_plan',p); if(p){editarPrescripcion(e,w,'series',String(p.length));editarPrescripcion(e,w,'reps',p[0].reps);c.peso=p[0].peso_kg==null?'':p[0].peso_kg+' kg';} sucio();pintarEditor(); });
       };
       card.querySelector('[data-more]').onclick = () => menuEjercicio(i);
     });
@@ -614,7 +669,7 @@
       ${Array.from({ length: m.semanas }, (_, i) => i + 1).filter(n => n !== w).map(n => `<button type="button" class="ms-op" data-w="${n}"><span><b>Semana ${n}</b><small>Copiar hacia la semana ${w}</small></span></button>`).join('')}`,
     (h, cerrar) => h.querySelectorAll('[data-w]').forEach(b => b.onclick = () => {
       const o = parseInt(b.dataset.w, 10);
-      m.plan.dias.forEach(d => d.ejercicios.forEach(e => { e.semanas[w - 1] = clon(e.semanas[o - 1]); }));
+      m.plan.dias.forEach(d => d.ejercicios.forEach(e => { e.semanas[w - 1] = {...clon(e.semanas[o - 1]), heredados: [] }; }));
       cerrar(); sucio(); toast(`Semana ${o} copiada a la semana ${w}`); pintarEditor();
     }));
   }
@@ -769,19 +824,28 @@
     return guardar(true);
   }
 
-  async function guardar(silencioso){
+  async function guardar(silencioso, semanaAActivar = null){
     const editor = E;
     if(editor.borrador?.publicando) return false;
+    if(!semanaAActivar && !editor.sucio && editor.m.id){ if(!silencioso){const v=editor.volver; E=null; v();} return true; }
     STCBorradores.persistir();
     const m = editor.m;
     m.nombre = (m.nombre || '').trim();
     if(!m.nombre){ toast('Ponle un nombre al mesociclo'); return false; }
     if(!exTotal(m)){ toast('Agrega al menos un ejercicio'); return false; }
+    try{
+      for(let w = 1; w <= m.semanas; w++){
+        const modificada = !m.id || firmaSemana(m.plan, w) !== firmaSemana(editor.original.plan, w);
+        if(modificada || w === semanaAActivar) filasDeSemana(m.plan, w, true);
+      }
+    }catch(err){ toast(err.message); return false; }
     if(m.alumno_id){
       const sinEj = m.plan.dias.find(d => !d.ejercicios.length);
       if(sinEj){ toast(`«${sinEj.nombre}» no tiene ejercicios: agrégale uno o elimina el día`); return false; }
     }
     const btn = $id('ms-guardar'); if(btn){ btn.disabled = true; }
+    const panel = root().querySelector('.ms');
+    if(panel) panel.inert = true;
     if(editor.borrador) editor.borrador.publicando = true;
     const ahora = new Date().toISOString();
     let creadoAhora = false;
@@ -805,17 +869,22 @@
         return true;
       }
       if(m.id){
-        const { error } = await sb.from('mesociclos').update({ nombre: m.nombre, objetivo: m.objetivo || null, semanas: m.semanas, plan: m.plan, inicio: m.inicio || null, updated_at: ahora }).eq('id', m.id);
+        let q = sb.from('mesociclos').update({ nombre: m.nombre, objetivo: m.objetivo || null, semanas: m.semanas, plan: m.plan, inicio: m.inicio || null, updated_at: ahora }).eq('id', m.id);
+        if(editor.original.updated_at) q=q.eq('updated_at',editor.original.updated_at);
+        const { data, error } = await q.select('id,updated_at');
         if(error) throw error;
+        if(!data?.length) throw new Error('Este mesociclo cambió desde otro dispositivo. El borrador se conserva; vuelve a abrirlo.');
+        m.updated_at = data[0].updated_at;
+        editor.original.updated_at = m.updated_at;
       } else {
         const { data, error } = await sb.from('mesociclos').insert({ creado_por: profile.id, alumno_id: null, nombre: m.nombre, objetivo: m.objetivo || null, semanas: m.semanas, estado:'plantilla', plan: m.plan }).select().single();
         if(error) throw error;
         m.id = data.id;
       }
       // Mesociclo en curso: si cambió la semana aplicada, se actualiza la rutina del alumno (la anterior queda en "Rutinas anteriores")
-      if(m.alumno_id && m.estado === 'activo' && m.semana_aplicada){
-        const w = m.semana_aplicada;
-        if(E.firmaInicial !== firmaSemana(m.plan, w)){
+      if(m.alumno_id && m.estado === 'activo' && (semanaAActivar || m.semana_aplicada)){
+        const w = semanaAActivar || m.semana_aplicada;
+        if(semanaAActivar || E.firmaInicial !== firmaSemana(m.plan, w)){
           await aplicarSemana(m, w, { actualizada:true });
           toast('Mesociclo guardado y rutina del alumno actualizada ✓');
         } else if(!silencioso) toast('Mesociclo guardado ✓');
@@ -827,6 +896,7 @@
       else {
         E.borrador = STCBorradores.abrir('mesociclo', m.alumno_id, m.id);
         E.original = clon(m);
+        E.revision = JSON.stringify([m.nombre,m.objetivo,m.semanas,m.inicio,m.plan]);
         E.recuperado = false;
         pintarEditor();
       }
@@ -836,7 +906,7 @@
       toast('No se pudo guardar: ' + (err && err.message ? err.message : 'error'));
       if(btn) btn.disabled = false;
       return false;
-    } finally { if(editor.borrador) editor.borrador.publicando = false; }
+    } finally { if(panel) panel.inert = false; if(editor.borrador) editor.borrador.publicando = false; }
   }
 
   async function duplicarPlantilla(m){
@@ -1069,29 +1139,6 @@
     };
   }
 
-  // ---------------------------------------------------------------- avance automático y tarjetas
-  async function avanzarSiCorresponde(m){
-    // Devuelve true si cambió algo. Reclama la semana primero para que dos pantallas abiertas a la vez no la apliquen dos veces.
-    const due = semanaPorFecha(m);
-    if(m.estado !== 'activo' || due < 1) return false;
-    if(due > m.semanas){
-      if((m.semana_aplicada || 0) < m.semanas) { /* aplicar la última semana antes de cerrar */ }
-      else { await sb.from('mesociclos').update({ estado:'completado', updated_at: new Date().toISOString() }).eq('id', m.id); m.estado = 'completado'; return true; }
-    }
-    const w = Math.min(due, m.semanas);
-    if((m.semana_aplicada || 0) >= w) return false;
-    const prev = m.semana_aplicada || null;
-    let q = sb.from('mesociclos').update({ semana_aplicada: w, updated_at: new Date().toISOString() }).eq('id', m.id);
-    q = prev == null ? q.is('semana_aplicada', null) : q.eq('semana_aplicada', prev);
-    const { data: reclamo, error } = await q.select('id');
-    if(error || !reclamo || !reclamo.length) return false;
-    try{ await aplicarSemana(m, w, { actualizada:true }); return true; }
-    catch(err){
-      await sb.from('mesociclos').update({ semana_aplicada: prev }).eq('id', m.id);
-      throw err;
-    }
-  }
-
   // Ficha del alumno: sin tarjeta propia. Los mesociclos se ven dentro de "Rutinas anteriores" (junto a las de fuerza y funcional).
   async function inyectarDetalle(alumnoId){
     if(!$id('alumno-nombre-holder') || $id('ms-hist-det')) return;
@@ -1102,10 +1149,7 @@
     ]);
     if(!$id('alumno-nombre-holder') || $id('ms-hist-det') || !al) return;
     const lista = (ms || []).map(normalizarPlan);
-    const activo = lista.find(x => x.estado === 'activo') || null;
-    const puede = (typeof esGestor === 'function' && esGestor()) || al.profesor_id === profile.id;
     const volver = () => renderCoachAlumnoDetail(alumnoId);
-    if(activo && puede){ try{ if(await avanzarSiCorresponde(activo)){ toast('Semana del mesociclo actualizada ✓'); volver(); return; } }catch(_e){ toast('No se pudo aplicar la nueva semana'); } }
     if(!lista.length) return;
     const txtMs = `${lista.length} mesociclo${lista.length === 1 ? '' : 's'}`;
     const existente = $id('btn-ver-historial-rutinas');
@@ -1199,20 +1243,6 @@
     const ver = $id('msa-ver'); if(ver) ver.onclick = () => verSoloLectura(activo, volver);
     const ant = $id('msa-ant'); if(ant) ant.onclick = () => anterioresDe(profile.id, volver, false);
     if(!activo) $id('ms-card-alumno').onclick = () => anterioresDe(profile.id, volver, false);
-  }
-
-  async function autoAvanzarHome(){
-    if(!profile || profile.role === 'alumno') return;
-    if(!(await disponible())) return;
-    const gestor = typeof esGestor === 'function' && esGestor();
-    const { data } = await sb.from('mesociclos').select('*').eq('estado', 'activo').not('alumno_id', 'is', null);
-    let n = 0;
-    for(const m of (data || [])){
-      if(!(gestor || m.creado_por === profile.id)) continue;
-      normalizarPlan(m);
-      try{ if(await avanzarSiCorresponde(m)) n++; }catch(_e){}
-    }
-    if(n) toast(`Se actualizó la semana de ${n} mesociclo${n === 1 ? '' : 's'} ✓`);
   }
 
   // ---------------------------------------------------------------- enganches a la app
@@ -1324,7 +1354,7 @@
   envolver('renderCoachAlumnoDetail', function(alumnoId){ return inyectarDetalle(alumnoId); });
   envolver('renderHistorialRutinas', function(alumno, volverFn, permitirDuplicar){ return mesociclosEnHistorial(alumno, volverFn, permitirDuplicar); });
   envolver('renderAlumnoHome', function(){ return inyectarAlumno(); });
-  envolver('renderCoachHome', function(){ return autoAvanzarHome(); });
 
-  window.UCMeso = { lista, planNuevo, filasDeSemana, aplicarProgresion, semanaPorFecha, normalizarPlan };
+  window.UCMeso = { lista, planNuevo, filasDeSemana, aplicarProgresion, semanaPorFecha, normalizarPlan, ejNuevo, editarPrescripcion };
 })();
+

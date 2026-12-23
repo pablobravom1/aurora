@@ -1805,3 +1805,8 @@ div:has(> .chip-sel){flex:1 1 100%!important;min-width:100%}
 .coach-list-item > .select-asignar-profesor{flex:1 1 140px;min-width:0;max-width:100%;}
 .coach-list-item:has(> .select-asignar-profesor) > .pill{margin-left:auto;}
 }
+
+:is(.stc-protocolos-alumno,.stc-abdomen-bloque){margin:12px 0;padding:14px;border:1px solid #3b3b3b;border-radius:12px;background:#171717}
+.stc-protocolo{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #333;font-size:13px}
+.stc-protocolo small{display:block;color:#aaa;margin-top:3px}.stc-protocolo strong{font-size:12px;text-align:right}.stc-protocolo-vigente{color:#8fdb8d}.stc-protocolo-vencido{color:#ff7474}.stc-protocolo-sin-registro{color:#ffff66}.stc-protocolo-sin-datos,.stc-protocolo-excepcion{color:#bbb}
+.stc-abdomen-bloque h3{margin:0 0 8px;color:#ffff66}.stc-abdomen-config{display:grid;grid-template-columns:repeat(auto-fit,minmax(85px,1fr));gap:8px;align-items:end}.stc-abdomen-config label{font-size:12px}.stc-abdomen-config input,.stc-abdomen-config select{width:100%;min-width:0;margin:4px 0}.stc-abdomen-ej{border-top:1px solid #333;margin:10px 0;padding-top:10px}.stc-audio-expandido{flex-wrap:wrap}.stc-audio-expandido audio{width:100%;flex:0 0 100%}.stc-audio-opciones{font-size:12px;margin-top:10px}.stc-audio-opciones a{color:#ffff66;display:block}.stc-audio-opciones span{display:block;color:#aaa;margin-top:4px}.stc-audio-error{font-size:12px;color:#ff9b8c}.stc-audio-opciones[hidden],.stc-audio-error[hidden],#descanso-controles button[hidden]{display:none!important}
