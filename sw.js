@@ -1,6 +1,6 @@
 // STC App — instalación, caché y notificaciones push.
 // No cachea datos de Supabase, solo el cascarón de la aplicación.
-const CACHE_NAME = 'stc-v30-ejercicio-extra';
+const CACHE_NAME = 'stc-v31-estabilidad';
 const APP_SHELL = [
   "./stc-banco-akadia-0.js", "./stc-banco-akadia-1.js", "./stc-banco-akadia-2.js", "./stc-banco-akadia-3.js", "./stc-banco-akadia-4.js",
   "./elevacion-piernas-suelo.webp", "./giro-ruso.webp", "./rotacion-tronco-polea.webp", "./battle-rope.webp", "./sentadilla-bosu.webp", "./elevacion-cadera-suelo.webp", "./elevacion-cadera-banda.webp", "./aduccion-cadera-maquina.webp",
@@ -88,3 +88,4 @@ self.addEventListener('notificationclick', (event) => {
     return self.clients.openWindow(destino);
   })());
 });
+

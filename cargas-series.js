@@ -47,8 +47,8 @@
   }
   function editar(ex, guardar) {
     const previo = document.activeElement;
-    const n = Math.max(1,Math.min(50,parseInt(ex.series_objetivo,10)||3));
-    let filas = clonar(plan(ex)) || Array.from({length:n}, () => ({peso_kg:kgTexto(ex.peso_objetivo),reps:String(ex.reps_objetivo||'10')}));
+    const n = Math.max(1,Math.min(50,parseInt(ex.series_objetivo,10)||1));
+    let filas = clonar(plan(ex)) || Array.from({length:n}, () => ({peso_kg:kgTexto(ex.peso_objetivo),reps:String(ex.reps_objetivo||'')}));
     const capa=document.createElement('div'); capa.className='uc-series-capa';
     capa.innerHTML=`<section class="uc-series-modal" role="dialog" aria-modal="true" aria-labelledby="uc-series-titulo"><h2 id="uc-series-titulo">Cada serie, a tu medida</h2><p>${esc(ex.nombre)} · Puedes variar peso y ${ex.unidad_objetivo==='seg'?'segundos':'repeticiones'} en cada serie.</p>${selector()}<div class="uc-series-filas"></div><p class="uc-series-error" role="alert"></p><button type="button" data-add>＋ Agregar otra serie</button><div class="uc-series-acciones"><button type="button" data-uniforme>Usar series iguales</button><button type="button" data-cancelar>Cancelar</button><button type="button" data-guardar class="btn">Guardar series</button></div></section>`;
     document.body.appendChild(capa); const antesOverflow=document.body.style.overflow; document.body.style.overflow='hidden';
@@ -70,5 +70,6 @@
   }
   window.UCCargas={FACTOR,unidad,numero,deKg,aKg,valor,formato,pesoHtml,kgTexto,leerTexto,texto,textoHtml,selector,cambiar,planValido,plan,clonar,resumen,tabla,siguiente,boton,editar,editarRutina};
 })();
+
 
 
