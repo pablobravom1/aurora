@@ -484,7 +484,7 @@ async function stcCargarEstadoProtocolos(alumno,rutina,holder){
   const datos=stcEstadoProtocolos(alumno,m?.inicio||rutina?.fecha,med.data?.[0]?.fecha);
   if(meso.error) datos[1]={nombre:'Macrociclo',estado:'sin-datos',texto:'No se pudo verificar'};
   if(med.error) datos[2]={nombre:'Medición corporal',estado:'sin-datos',texto:'No se pudo verificar'};
-  holder.innerHTML=`<section class="card stc-protocolos-alumno"><h2>Mis protocolos</h2><p class="sub">Tu seguimiento con el profesor</p>${datos.map(d=>`<div class="stc-protocolo"><span>${escapeHtml(d.nombre)}${d.fecha?`<small>${d.estado==='vencido'?'Venció':'Vence'} el ${formatDateShort(d.fecha)}</small>`:''}</span><strong class="stc-protocolo-${d.estado}">${escapeHtml(d.texto)}</strong></div>`).join('')}<p class="sub" style="margin:10px 0 0">Si falta un registro, consúltalo con tu profesor.</p></section>`;
+  holder.innerHTML=`<section class="card stc-protocolos-alumno"><h2>Mis protocolos</h2><p class="sub">Registros de STC App</p>${datos.map(d=>`<div class="stc-protocolo"><span>${escapeHtml(d.nombre)}${d.fecha?`<small>${d.estado==='vencido'?'Venció':'Vence'} el ${formatDateShort(d.fecha)}</small>`:''}</span><strong class="stc-protocolo-${d.estado}">${escapeHtml(d.texto)}</strong></div>`).join('')}<p class="sub" style="margin:10px 0 0">Si tu profesor registró algo fuera de la app, consúltale para confirmar el estado.</p></section>`;
 }
 // Línea de estado "Rutina: 12 ago (vencida)" — en rojo si venció. Uso exclusivo de vistas de coach/super admin.
 // notaExtra es opcional (ej. "no aplica"/"no quiso") — se agrega entre paréntesis
@@ -3390,20 +3390,47 @@ function inicializarReproductorAudio(contenedor){
     audio.controls=abierto; audio.style.display=abierto?'block':'none'; opciones.hidden=!abierto;
     cont.classList.toggle('stc-audio-expandido',abierto);
   };
-  let reintento=false;
-  const fallar=async()=>{
-    if(reintento) { aviso.hidden=false; aviso.textContent='No se pudo reproducir este audio. Prueba abrir el original; si persiste, informa a soporte.'; if(ampliar.getAttribute('aria-expanded')!=='true') ampliar.click(); return; }
-    reintento=true;
-    try{
-      const path=extraerPathStorage(audio.src,'entrevistas');
-      if(!path) throw Error('sin ruta');
-      const {data,error}=await sb.storage.from('entrevistas').createSignedUrl(path,3600);
-      if(error||!data?.signedUrl) throw error||Error('sin URL');
-      audio.src=data.signedUrl; opciones.querySelector('a').href=data.signedUrl; audio.load();
-      aviso.hidden=false; aviso.textContent='Audio recuperado. Pulsa reproducir nuevamente.';
-    }catch(_){ aviso.hidden=false; aviso.textContent='No se pudo cargar el audio. Prueba abrir el original o revisa los permisos de acceso.'; if(ampliar.getAttribute('aria-expanded')!=='true') ampliar.click(); }
+  let recuperando = null;
+  let intenteRecuperar = false;
+  let usandoOtraFuente = false;
+  const link = opciones.querySelector('a');
+  const mostrarAviso = mensaje => {
+    aviso.hidden = false;
+    aviso.textContent = mensaje;
+    if(ampliar.getAttribute('aria-expanded') !== 'true') ampliar.click();
   };
-
+  const cambiarFuente = url => {
+    usandoOtraFuente = true;
+    audio.src = url;
+    link.href = url;
+    link.textContent = 'Abrir audio por separado';
+    audio.load();
+  };
+  const fallar = error => {
+    if(error?.name === 'AbortError' || !bloque.isConnected) return;
+    if(error?.name === 'NotAllowedError'){
+      mostrarAviso('Pulsa ▶ en los controles del reproductor para permitir la reproducción.');
+      return;
+    }
+    if(recuperando) return recuperando;
+    if(intenteRecuperar){
+      mostrarAviso('Este navegador no pudo reproducir el archivo. Prueba abrirlo por separado o usar otro dispositivo.');
+      return;
+    }
+    intenteRecuperar = true;
+    recuperando = (async () => {
+      const path = extraerPathStorage(audio.src,'entrevistas');
+      if(!path) throw new Error('fuente sin ruta STC');
+      const {data,error} = await sb.storage.from('entrevistas').createSignedUrl(path,3600);
+      if(error || !data?.signedUrl) throw error || new Error('sin enlace de audio');
+      if(!bloque.isConnected) return;
+      cambiarFuente(data.signedUrl);
+      mostrarAviso('Cargando una segunda conexión al audio…');
+    })().catch(() => {
+      mostrarAviso('No se pudo cargar el audio. Prueba abrir el original con los controles de abajo.');
+    }).finally(() => { recuperando = null; });
+    return recuperando;
+  };
   const actualizarTexto = () => {
     const actual = formatMSS(Math.floor(audio.currentTime || 0));
     const totalTxt = total != null ? formatMSS(total) : '--:--';
@@ -3422,14 +3449,22 @@ function inicializarReproductorAudio(contenedor){
       total = Math.round(audio.duration);
     }
     actualizarTexto();
+    if(usandoOtraFuente){
+      usandoOtraFuente = false;
+      mostrarAviso('El audio está listo. Pulsa reproducir para escucharlo.');
+    }
   });
   audio.addEventListener('timeupdate', actualizarTexto);
-  audio.addEventListener('error', fallar);
+  audio.addEventListener('error', () => fallar(audio.error));
   audio.addEventListener('play', () => { btnPlay.innerHTML = ICONS.pause; });
   audio.addEventListener('pause', () => { btnPlay.innerHTML = ICONS.play; });
   audio.addEventListener('ended', () => { btnPlay.innerHTML = ICONS.play; });
 
-  btnPlay.onclick = async () => { if(!audio.paused){audio.pause();return;} try{await audio.play(); aviso.hidden=true;}catch(_){await fallar();} };
+  btnPlay.onclick = async () => {
+    if(!audio.paused){ audio.pause(); return; }
+    try{ await audio.play(); aviso.hidden = true; }
+    catch(error){ await fallar(error); }
+  };
 
   const buscarPorPosicion = (clientX) => {
     if(!total) return;
